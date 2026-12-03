@@ -40,8 +40,9 @@ For anything else, open an issue with the record number (for example V1091) and 
 
 - **Accept:** merge the pull request. **Refuse:** close it. The issue then closes by itself.
 - **Files corrected:** the record in `records/`. For volumes 1–6, the source files too (`bibliographic_records_json/` and `bibliographic_records/`).
-- **Volume 7:** its source files are not in this repository. Correct them too before the next export, or the mistake will come back.
+- **Volume 7:** the files that its records were made from are not in this repository. A new export from them would bring the mistakes back.
 - **Older issue:** go to Actions > apply correction > Run workflow, and type the issue number.
+- **Issue still open after your decision?** Go to Actions > close correction > Run workflow.
 
 ### Catalog statistics
 

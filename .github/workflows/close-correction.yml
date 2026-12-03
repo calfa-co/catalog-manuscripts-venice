@@ -7,14 +7,17 @@
 # After a merge, the other waiting corrections of the same record are rebuilt on
 # the new version. Otherwise GitHub would report a conflict, because they change
 # the same files.
+#
+# GitHub does not start this when the pull request has a conflict. So each run
+# looks at every waiting correction, and catches up on what was missed. To catch
+# up at once: Actions > close correction > Run workflow.
 name: close correction
 
-# Not "pull_request": GitHub does not start it when the pull request has a
-# conflict. "pull_request_target" always starts, and is safe here because no code
-# from the pull request is run.
+# Not "pull_request_target": GitHub blocks it on public repositories.
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
+  workflow_dispatch:
 
 permissions:
   actions: write
@@ -22,47 +25,69 @@ permissions:
   issues: write
   pull-requests: read
 
+# One run at a time, so that no issue is answered twice.
+concurrency: close-correction
+
 jobs:
   close:
     # Only the branches of the robot. A pull request from a fork never gets here.
     if: >-
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      startsWith(github.event.pull_request.head.ref, 'correction/')
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.event.pull_request.head.ref, 'correction/'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/github-script@v8
         with:
           script: |
             const { owner, repo } = context.repo;
-            const pr = context.payload.pull_request;
-            const num = Number(pr.head.ref.replace('correction/', ''));
-            if (!Number.isInteger(num) || num < 1) return core.info(`no issue number in ${pr.head.ref}`);
+            const base = context.payload.repository.default_branch;
+            const waiting = (await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, labels: 'awaiting-review', state: 'all', per_page: 100,
+            })).filter(issue => !issue.pull_request);
+            const open = (await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', per_page: 100,
+            })).filter(pr => pr.head.repo && pr.head.repo.full_name === `${owner}/${repo}`);
+            const inReview = new Set(open.map(pr => pr.head.ref));
+            const published = new Set();
 
-            await github.rest.issues.removeLabel({ owner, repo, issue_number: num,
-              name: 'awaiting-review' }).catch(() => {});
-            if (!pr.merged) {
-              await github.rest.issues.addLabels({ owner, repo, issue_number: num,
-                labels: ['declined'] }).catch(() => {});
+            for (const { number: num } of waiting) {
+              const branch = `correction/${num}`;
+              if (inReview.has(branch)) continue;
+              const last = (await github.rest.pulls.list({
+                owner, repo, state: 'all', head: `${owner}:${branch}` })).data[0];
+              // No pull request: an editor still has to open it by hand.
+              if (!last) continue;
+              const pr = (await github.rest.pulls.get({
+                owner, repo, pull_number: last.number })).data;
+
+              // The label goes first: without it, the issue cannot be answered twice.
+              await github.rest.issues.removeLabel({ owner, repo, issue_number: num,
+                name: 'awaiting-review' });
+              if (!pr.merged) {
+                await github.rest.issues.addLabels({ owner, repo, issue_number: num,
+                  labels: ['declined'] }).catch(() => {});
+              }
+              await github.rest.issues.createComment({ owner, repo, issue_number: num,
+                body: pr.merged
+                  ? `:white_check_mark: **Published.** Approved by @${pr.merged_by.login} in #${pr.number}. The site shows the new text within about five minutes.`
+                  : `This correction was not accepted (see #${pr.number}). Nothing was changed.` });
+              await github.rest.issues.update({ owner, repo, issue_number: num, state: 'closed',
+                state_reason: pr.merged ? 'completed' : 'not_planned' }).catch(() => {});
+              await github.rest.git.deleteRef({ owner, repo, ref: `heads/${branch}` })
+                .catch(() => {});
+              core.info(`#${num}: ${pr.merged ? 'published' : 'refused'}`);
+
+              // Titles look like "correction: V1091 (relieur)".
+              const record = /^correction: (\S+) \(/.exec(pr.title);
+              if (pr.merged && record) published.add(record[1]);
             }
-            await github.rest.issues.createComment({ owner, repo, issue_number: num,
-              body: pr.merged
-                ? `:white_check_mark: **Published.** Approved by @${pr.merged_by.login} in #${pr.number}. The site shows the new text within about five minutes.`
-                : `This correction was not accepted (see #${pr.number}). Nothing was changed.` });
-            await github.rest.issues.update({ owner, repo, issue_number: num, state: 'closed',
-              state_reason: pr.merged ? 'completed' : 'not_planned' }).catch(() => {});
-            await github.rest.git.deleteRef({ owner, repo, ref: `heads/${pr.head.ref}` })
-              .catch(() => {});
 
-            if (!pr.merged) return;
-            // Titles look like "correction: V1091 (relieur)".
-            const record = /^correction: (\S+) \(/.exec(pr.title);
-            if (!record) return;
-            const open = await github.paginate(github.rest.pulls.list, {
-              owner, repo, state: 'open', per_page: 100 });
-            for (const other of open) {
-              const branch = /^correction\/(\d+)$/.exec(other.head.ref);
-              if (!branch || !other.title.startsWith(`correction: ${record[1]} (`)) continue;
+            for (const pr of open) {
+              const issue = /^correction\/(\d+)$/.exec(pr.head.ref);
+              const record = /^correction: (\S+) \(/.exec(pr.title);
+              if (!issue || !record || !published.has(record[1])) continue;
               await github.rest.actions.createWorkflowDispatch({ owner, repo,
-                workflow_id: 'apply-correction.yml', ref: pr.base.ref, inputs: { issue: branch[1] } });
-              core.info(`rebuilding #${other.number}`);
+                workflow_id: 'apply-correction.yml', ref: base, inputs: { issue: issue[1] } });
+              core.info(`rebuilding #${pr.number}`);
             }

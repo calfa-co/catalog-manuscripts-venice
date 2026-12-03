@@ -230,13 +230,21 @@ def corrected(fields: dict, change: Change) -> str:
         raise Refused(f"The new text of **{name}** holds invisible characters ({', '.join(hidden[:5])}). "
                       "They often come from copy and paste. Remove them, then edit this issue.")
 
+    already = Refused(f"**{name}** already holds the new text. "
+                      "Someone else may have sent the same correction first.")
     if change.whole:
+        if value.strip() == change.new.strip():
+            raise already
         if value.strip() != change.old.strip():
             raise Refused(f"The text of **{name}** has changed since this report. "
                           "Open the record on the site and send the correction again.")
         return change.new
 
     first = value.find(change.old)
+    # When the correction only adds text, the old text is still there after the
+    # first time. Without this test, the same text would be added twice.
+    if change.new and change.new in value and (first < 0 or change.old in change.new):
+        raise already
     if first < 0:
         raise Refused(f"The old text is no longer in **{name}**. The record may have changed since "
                       "this report. Open the record on the site and send the correction again.")
@@ -305,8 +313,8 @@ def write_sources(result: Result) -> None:
             result.notes.append(f"`{source}` holds a different text, so it was left as it is, "
                                 "fully or in part. Correct it by hand.")
     else:
-        result.notes.append("The source file of this record is not in this repository. "
-                            "Correct it there too before the next export.")
+        result.notes.append("The file that this record was made from is not in this repository. "
+                            "A new export from it would bring the mistake back.")
 
     if text.is_file():
         with open(text, encoding="utf-8", newline="") as fh:
