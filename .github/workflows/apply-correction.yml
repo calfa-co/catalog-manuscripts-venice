@@ -1,0 +1,206 @@
+# Turns a correction issue into a pull request.
+#
+# 1. A reader corrects a text on catalogs.calfa.fr. The site opens a GitHub issue
+#    that holds the correction.
+# 2. This workflow checks the correction and edits the files on a new branch,
+#    correction/<issue number>.
+# 3. It opens a pull request. An editor merges it (published) or closes it
+#    (refused). close-correction.yml then tidies up.
+#
+# The default branch is never changed here: nothing reaches the site without an
+# editor.
+#
+# Editing the issue updates the pull request. To process an older issue:
+# Actions > apply correction > Run workflow, then type the issue number.
+#
+# One setting is needed. In Settings > Actions > General, tick "Allow GitHub
+# Actions to create and approve pull requests". Without it, the workflow prepares
+# the branch and posts a link to open the pull request by hand.
+name: apply correction
+
+on:
+  issues:
+    types: [opened, edited]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Number of the issue to process
+        required: true
+        type: number
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+# One run at a time for each issue. Different issues do not wait for each other.
+concurrency:
+  group: correction-${{ github.event.issue.number || inputs.issue }}
+
+env:
+  # How many corrections one outside contributor may have waiting for review.
+  LIMIT: 50
+
+jobs:
+  apply:
+    # Looks at the text of the issue, never at its labels: GitHub drops the
+    # labels of a pre-filled issue when its author is not on the team.
+    # The second test finds the older issues, typed under headings.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.issue.body, '<!-- correction:begin -->') ||
+      (contains(github.event.issue.body, '**Field:**') &&
+       contains(github.event.issue.body, '## Suggested correction'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Read the issue and choose what to do
+        id: route
+        uses: actions/github-script@v8
+        env:
+          ISSUE: ${{ github.event.issue.number || inputs.issue }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const num = Number(process.env.ISSUE);
+            const issue = (await github.rest.issues.get({ owner, repo, issue_number: num })).data;
+            if (issue.pull_request) return core.setFailed(`#${num} is a pull request, not an issue.`);
+
+            // The text goes through a file. It is written by the public, so it
+            // must never become part of a command.
+            require('fs').writeFileSync(`${process.env.RUNNER_TEMP}/issue.md`, issue.body || '');
+
+            // Pull requests may be switched off in the settings of the repository.
+            let pr;
+            try {
+              pr = (await github.rest.pulls.list({
+                owner, repo, state: 'all', head: `${owner}:correction/${num}` })).data[0];
+            } catch (e) { core.warning(`could not look for a pull request: ${e.message}`); }
+
+            let route;
+            if (pr) route = pr.state === 'open' ? 'update' : 'locked';
+            else if (issue.state !== 'open') route = 'skip';
+            else {
+              route = 'propose';
+              let role = 'none';
+              try {
+                role = (await github.rest.repos.getCollaboratorPermissionLevel({
+                  owner, repo, username: issue.user.login })).data.permission;
+              } catch (e) { core.info(`could not read the role of the author: ${e.message}`); }
+              if (!['admin', 'write'].includes(role)) {
+                const waiting = await github.paginate(github.rest.issues.listForRepo, {
+                  owner, repo, creator: issue.user.login, labels: 'awaiting-review',
+                  state: 'open', per_page: 100 });
+                if (waiting.length >= Number(process.env.LIMIT)) route = 'held';
+              }
+            }
+            core.info(`issue #${num}: ${route}`);
+            if (route === 'skip') core.notice(`Issue #${num} is closed. Reopen it to process it.`);
+            core.setOutput('route', route);
+            core.setOutput('go', String(['propose', 'update'].includes(route)));
+            core.setOutput('issue', String(num));
+            core.setOutput('user', issue.user.login);
+            core.setOutput('user_id', String(issue.user.id));
+            core.setOutput('pr', pr ? String(pr.number) : '');
+            core.setOutput('merged', String(Boolean(pr && pr.merged_at)));
+
+      - uses: actions/checkout@v5
+        if: steps.route.outputs.go == 'true'
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Check the correction and edit the files
+        id: apply
+        if: steps.route.outputs.go == 'true'
+        env:
+          ISSUE_FILE: ${{ runner.temp }}/issue.md
+          ISSUE_NUM: ${{ steps.route.outputs.issue }}
+          ISSUE_USER: ${{ steps.route.outputs.user }}
+          PR_FILE: ${{ runner.temp }}/pr.md
+        run: python3 .github/scripts/apply_correction.py
+
+      - name: Push the correction on its own branch
+        if: steps.apply.outputs.changed == 'true'
+        env:
+          ISSUE_NUM: ${{ steps.route.outputs.issue }}
+          ISSUE_USER: ${{ steps.route.outputs.user }}
+          AUTHOR_ID: ${{ steps.route.outputs.user_id }}
+          TITLE: ${{ steps.apply.outputs.title }}
+        run: |
+          git config user.name  "catalog-bot"
+          git config user.email "actions@github.com"
+          printf '%s\n\nProposed in #%s\n\nCo-authored-by: %s <%s+%s@users.noreply.github.com>\n' \
+            "$TITLE" "$ISSUE_NUM" "$ISSUE_USER" "$AUTHOR_ID" "$ISSUE_USER" > "$RUNNER_TEMP/msg"
+          git checkout -q -B "correction/$ISSUE_NUM"
+          git add -u
+          git commit -q -F "$RUNNER_TEMP/msg"
+          git push -q --force origin "correction/$ISSUE_NUM"
+
+      - name: Open the pull request and answer on the issue
+        if: always() && steps.route.outputs.route != '' && steps.route.outputs.route != 'skip'
+        uses: actions/github-script@v8
+        env:
+          ROUTE: ${{ steps.route.outputs.route }}
+          ISSUE: ${{ steps.route.outputs.issue }}
+          PR: ${{ steps.route.outputs.pr }}
+          MERGED: ${{ steps.route.outputs.merged }}
+          CHANGED: ${{ steps.apply.outputs.changed }}
+          MESSAGE: ${{ steps.apply.outputs.message }}
+          TITLE: ${{ steps.apply.outputs.title }}
+          PR_FILE: ${{ runner.temp }}/pr.md
+          STATUS: ${{ job.status }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const env = process.env;
+            const num = Number(env.ISSUE), pr = Number(env.PR);
+            const say = body => github.rest.issues.createComment({
+              owner, repo, issue_number: num, body });
+            const label = labels => github.rest.issues.addLabels({
+              owner, repo, issue_number: num, labels }).catch(() => {});
+            const unlabel = name => github.rest.issues.removeLabel({
+              owner, repo, issue_number: num, name }).catch(() => {});
+            await label(['correction']);
+
+            if (env.ROUTE === 'locked') {
+              return say(env.MERGED === 'true'
+                ? `This correction is already published (#${pr}). To change the text again, send a new correction from the site.`
+                : `This correction was refused (#${pr}). To propose it again, send a new correction from the site.`);
+            }
+            if (env.ROUTE === 'held') {
+              await label(['on-hold']);
+              return say(`:pause_button: **On hold.** You already have ${env.LIMIT} corrections waiting for review. Once some have been reviewed, edit this issue (any change will do) to send this one.`);
+            }
+            if (env.CHANGED !== 'true' || env.STATUS !== 'success') {
+              await label(['needs-review']);
+              const reason = env.CHANGED === 'false' ? env.MESSAGE
+                : ':x: **Not applied.** Something went wrong on our side. An editor will look at it.';
+              return say(reason + (env.ROUTE === 'update'
+                ? ` Pull request #${pr} still holds the previous version.` : ''));
+            }
+
+            await unlabel('needs-review');
+            await unlabel('on-hold');
+            await label(['awaiting-review']);
+            const title = env.TITLE, branch = `correction/${num}`;
+            const base = context.payload.repository.default_branch;
+            const body = require('fs').readFileSync(env.PR_FILE, 'utf8');
+
+            if (env.ROUTE === 'update') {
+              await github.rest.pulls.update({ owner, repo, pull_number: pr, title, body });
+              // Started by hand or after another merge: same text, so no message.
+              if (context.eventName === 'workflow_dispatch') return;
+              await github.rest.issues.createComment({ owner, repo, issue_number: pr,
+                body: `Issue #${num} was edited. This pull request now holds the new version: check it again before merging.` });
+              return say(`:hourglass: Pull request #${pr} now holds your new version.`);
+            }
+            try {
+              const { data } = await github.rest.pulls.create({
+                owner, repo, head: branch, base, title, body });
+              await github.rest.issues.addLabels({ owner, repo, issue_number: data.number,
+                labels: ['correction'] }).catch(() => {});
+              return say(`:hourglass: **Ready for review** in #${data.number}. An editor will compare it with the printed catalogue. It is published once approved.`);
+            } catch (e) {
+              core.warning(`could not open the pull request: ${e.message}`);
+              const query = new URLSearchParams({ quick_pull: '1', title, body: `Closes #${num}` });
+              return say(`:hourglass: **Checked.** The correction is ready, but this repository does not let the robot open pull requests. An editor can [open it here](https://github.com/${owner}/${repo}/compare/${base}...${branch}?${query}).`);
+            }

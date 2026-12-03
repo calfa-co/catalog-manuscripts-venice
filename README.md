@@ -26,7 +26,22 @@ One of the major obstacles was to work with old scans of poor quality. Despite s
 
 ### How to contribute
 
-You have identified a typo or a mistake in a bibliographic record? Please open a new issue with the ID of the bibliographic record and the your proofreading.
+Have you found a typo? You need a free GitHub account.
+
+1. Open the record on [catalogs.calfa.fr](https://catalogs.calfa.fr).
+2. Press **Correct** next to the text, fix it, then press **Send to GitHub**.
+3. GitHub opens a form that is already filled in. Press **Create**.
+
+A robot checks your correction and opens a pull request. An editor compares it with the printed catalogue, then accepts or refuses it. Once accepted, it appears on the site within about five minutes.
+
+For anything else, open an issue with the record number (for example V1091) and a short explanation.
+
+#### For editors
+
+- **Accept:** merge the pull request. **Refuse:** close it. The issue then closes by itself.
+- **Files corrected:** the record in `records/`. For volumes 1–6, the source files too (`bibliographic_records_json/` and `bibliographic_records/`).
+- **Volume 7:** its source files are not in this repository. Correct them too before the next export, or the mistake will come back.
+- **Older issue:** go to Actions > apply correction > Run workflow, and type the issue number.
 
 ### Catalog statistics
 

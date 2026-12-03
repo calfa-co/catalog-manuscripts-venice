@@ -1,0 +1,68 @@
+# Tidies up after an editor has decided on a correction.
+#
+# Merged: the issue is told that the correction is published, and is closed.
+# Closed without merging: the issue is told that it was refused, and is closed.
+# In both cases the branch is deleted.
+#
+# After a merge, the other waiting corrections of the same record are rebuilt on
+# the new version. Otherwise GitHub would report a conflict, because they change
+# the same files.
+name: close correction
+
+# Not "pull_request": GitHub does not start it when the pull request has a
+# conflict. "pull_request_target" always starts, and is safe here because no code
+# from the pull request is run.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: write
+  contents: write
+  issues: write
+  pull-requests: read
+
+jobs:
+  close:
+    # Only the branches of the robot. A pull request from a fork never gets here.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      startsWith(github.event.pull_request.head.ref, 'correction/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const pr = context.payload.pull_request;
+            const num = Number(pr.head.ref.replace('correction/', ''));
+            if (!Number.isInteger(num) || num < 1) return core.info(`no issue number in ${pr.head.ref}`);
+
+            await github.rest.issues.removeLabel({ owner, repo, issue_number: num,
+              name: 'awaiting-review' }).catch(() => {});
+            if (!pr.merged) {
+              await github.rest.issues.addLabels({ owner, repo, issue_number: num,
+                labels: ['declined'] }).catch(() => {});
+            }
+            await github.rest.issues.createComment({ owner, repo, issue_number: num,
+              body: pr.merged
+                ? `:white_check_mark: **Published.** Approved by @${pr.merged_by.login} in #${pr.number}. The site shows the new text within about five minutes.`
+                : `This correction was not accepted (see #${pr.number}). Nothing was changed.` });
+            await github.rest.issues.update({ owner, repo, issue_number: num, state: 'closed',
+              state_reason: pr.merged ? 'completed' : 'not_planned' }).catch(() => {});
+            await github.rest.git.deleteRef({ owner, repo, ref: `heads/${pr.head.ref}` })
+              .catch(() => {});
+
+            if (!pr.merged) return;
+            // Titles look like "correction: V1091 (relieur)".
+            const record = /^correction: (\S+) \(/.exec(pr.title);
+            if (!record) return;
+            const open = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', per_page: 100 });
+            for (const other of open) {
+              const branch = /^correction\/(\d+)$/.exec(other.head.ref);
+              if (!branch || !other.title.startsWith(`correction: ${record[1]} (`)) continue;
+              await github.rest.actions.createWorkflowDispatch({ owner, repo,
+                workflow_id: 'apply-correction.yml', ref: pr.base.ref, inputs: { issue: branch[1] } });
+              core.info(`rebuilding #${other.number}`);
+            }
